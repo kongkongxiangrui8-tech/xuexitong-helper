@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         学习通辅助填选－人工核对修复版
 // @namespace    github.aajddjkfkfke.xuexitong
-// @version      1.3.8
-// @description  ⚠ 仅限技术研究，禁止用于网课刷课，后果自负｜视频与测验自动处理；右侧目录出现对号（✓）即直接进入下一节，视频播完也先等对号；空小节自动跳过；跳节卡住会自愈解锁；只往前走不会跳回旧节；核对答案自动提交；最高 10x（kongxiangrui 修订署名版）
+// @version      1.3.9
+// @description  ⚠ 仅限技术研究，禁止用于网课刷课，后果自负｜视频与测验自动处理；右侧目录出现对号（✓）即直接进入下一节；平台写明“未完成任务点前不可倍速/需实际观看≥90%”时自动改用 1x 补齐观看时长，不再强行 10x 重播；空小节自动跳过；跳节卡住会自愈解锁；只往前走不会跳回旧节；核对答案自动提交；最高 10x（kongxiangrui 修订署名版）
 // @author       kongxiangrui,ciallo(∠・ω)⌒☆
 // @match        *://*.chaoxing.com/mycourse/studentstudy*
 // @match        *://*.chaoxing.com/mooc2-ans/mycourse/studentstudy*
@@ -34,6 +34,13 @@
 // 以上后果均由使用者自行承担。若不同意上述条款，请立即停止使用并删除本脚本。
 // ===========================================================================
 
+// ---------------------------------------------------------------------------
+// 1.3.9 修“10x 视频播完后重新播放、左侧任务点始终不打勾”：
+//   学习通任务点明确写着“观看时长需 ≥ 总时长的 90% (未完成任务点前, 当前视频不可倍速、不可拖拽)”。
+//   平台按真实观看时长结算，脚本把 playbackRate 强行锁到 10x 也不会被打勾；旧的“12 秒没对号就点下一节”
+//   还会被平台的“任务点未完成”确认挡住，再切回视频自动重播，形成无限循环。
+//   现在会读取任务点条件，受限视频自动按 1x 实际播放；真等不到对号时也只从头按 1x 重播补齐，
+//   不再点“下一节”，更不跳过没打勾的小节。平台允许倍速的视频仍按面板选择 5x/10x。
 // ---------------------------------------------------------------------------
 // 1.3.8 完成通知：整门课跑完时，①面板变绿并写“全部小节已完成”；②发一条系统通知
 //   （Tampermonkey 的 GM_notification，会出现在 Windows 右下角）；③标签页标题前加“✅ 全部完成”；
@@ -111,14 +118,14 @@
 // ---------------------------------------------------------------------------
 
 /*
- * 安装：用全部代码替换现有脚本，保存后刷新课程页，确认 v1.3.8-merged。
+ * 安装：用全部代码替换现有脚本，保存后刷新课程页，确认 v1.3.9-merged。
  * 使用：勾选“辅助填选”后点击开始；默认开启“自动提交”，核对通过后自动点击提交和确认。
  * 手动：取消“自动提交”可保留人工交卷；停止按钮会取消尚未执行的提交或确认。
  * 课件：支持 PPT/PDF/文档与正文阅读页；识别后等右侧对号再切换，不再按固定延时抢跳。
  * 完成：以右侧目录的对号（✓）为准——当前小节一旦出现完成标记，立刻点目录里的下一小节；
  *       不再“识别到 PPT 就抢先点下一节”，对号没出现就原地等待（面板“下一节”可手动切）。
  *       例外：页面明确显示“暂无内容”的空小节永远不会有对号，10 秒后自动跳过。
- * 倍速：支持 5x、10x；本次升级将目标设为 10x，以面板底部“实际”速度为准。
+ * 倍速：支持 5x、10x；平台标明“未完成任务点前不可倍速/需实际观看≥90%”时自动改用 1x，避免 10x 播完不出对号。
  * 校验：检查题数、真实选择状态和本地答案字段。看不到保存字段时停止，不按已保存处理。
  * 结果：自动提交后检查平台返回的作答记录；结果不明、记录为空或平台报错时停止，禁止自动重试。
  * 文字：超星用字体替换防复制（屏幕显示正常，复制/读取出来却是别的字，如“坚持”变“乱叁”）。
@@ -131,7 +138,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.3.8-merged';
+    const VERSION = '1.3.9-merged';
     const AI_CONFIG = Object.freeze({ model: 'deepseek-flash', effort: 'low', maxTokens: 32000 });
     const BOOT_KEY = '__xuexitongDeepSeekPanelBooted';
     const API_URL = 'https://api.deepseek.com/chat/completions';
@@ -228,6 +235,15 @@
     }
 
     let rateBlocked = false;
+    // 平台可能在本任务点完成前禁止倍速（例如“观看时长需≥总时长90%，不可倍速、不可拖拽”）。
+    // 此时无论面板选了几倍速，都临时把实际倍速压到 1x，等进入允许倍速的小节再恢复。
+    let rateLimitCeiling = 0;
+
+    function playbackTargetRate() {
+        const requested = Number(settings.rate) || 0;
+        if (rateLimitCeiling > 0) return requested > 0 ? Math.min(requested, rateLimitCeiling) : rateLimitCeiling;
+        return requested;
+    }
 
     function installRateLock(video) {
         if (!video || video.__xtRateLockInstalled) return;
@@ -272,7 +288,7 @@
     }
 
     function applyPlaybackRate(video) {
-        const rate = Number(settings.rate) || 0;
+        const rate = playbackTargetRate();
         if (!video || rate <= 0) return false;
         if (video.__xtRateRequested !== rate) {
             video.__xtRateRequested = rate;
@@ -1890,6 +1906,32 @@
         return '';
     }
 
+    // v1.3.9：读取当前小节的任务点规则。
+    // 这套课的视频页会明确写出“观看时长需 ≥ 总时长的 90% (未完成任务点前, 当前视频不可倍速、不可拖拽)”。
+    // 平台按真实观看时长结算，脚本再强行把 playbackRate 设成 10x 也不会被打勾：视频播完只会被打回重播。
+    function videoTaskContext() {
+        let noSpeed = false;
+        let condition = '';
+        let limit = '';
+        for (const doc of courseDocuments()) {
+            let nodes = [];
+            try {
+                nodes = doc.querySelectorAll('.task-condition-text,.task-condition,.jobLimitTip,.videoLimitTip');
+            } catch (error) {
+                continue;
+            }
+            for (const element of nodes) {
+                if (!safeVisible(element)) continue;
+                const text = clean(element.innerText || element.textContent);
+                if (!text) continue;
+                if (/不可倍速|不能倍速|禁止倍速|不可加速|不能加速/.test(text)) noSpeed = true;
+                if (/完成条件|观看时长需/.test(text)) condition = truncate(text, 100);
+                if (/已达上限/.test(text) && /视频/.test(text)) limit = truncate(text, 100);
+            }
+        }
+        return { noSpeed, condition, limit };
+    }
+
     // 找到课件页里真正能滚动的容器（PDF/PPT 阅读器），用于自动翻到底。
     function coursewareScroller() {
         let best = null;
@@ -3024,6 +3066,13 @@
                 }
                 log('info', `当前学习步骤：${this._currentStepTitle() || '等待页面加载'}`);
                 this._videoEl = null;
+                rateLimitCeiling = 0;
+                rateBlocked = false;
+                this._rateLimitKey = '';
+                this._forceSlowKey = '';
+                this._videoLimitKey = '';
+                this._syncVideoRateLimit();
+                if (state.mode === 'error' && this._videoLimitKey) return;
                 this._getVideoEl();
                 this._clearCheckInterval();
                 if (getJQuery()?.fn) this._bindStepNavigation();
@@ -3217,6 +3266,7 @@
                     const video = this._getVideoEl();
                     if (!video) return;
                     if (this._inlineQuizBusy) return;
+                    this._syncVideoRateLimit();
                     applyPlaybackRate(video);
                     video.muted = true;
                     video.defaultMuted = true;
@@ -3243,12 +3293,118 @@
                         }
                     }
                     if (video.ended && this._isPlaying) {
-                        this._isPlaying = false;
-                        setTimeout(() => this.nextUnit(), 400);
+                        // 交给统一的结束处理：先等对号，绝不在这里直接点“下一节”。
+                        this._handleVideoEnded();
                     }
                 } catch (error) {
                     log('error', `视频状态检查失败：${error.message || error}`);
                 }
+            },
+            _syncVideoRateLimit() {
+                if (this._destroyed) return false;
+                const context = videoTaskContext();
+                const step = learningStepSnapshot().identity;
+                if (context.limit) {
+                    if (this._videoLimitKey !== step) {
+                        this._videoLimitKey = step;
+                        this._clearCheckInterval();
+                        if (this._videoWaitTimer) {
+                            clearTimeout(this._videoWaitTimer);
+                            this._videoWaitTimer = null;
+                        }
+                        this._isPlaying = false;
+                        const video = this._videoEl;
+                        if (video && !video.paused) {
+                            try { video.pause(); } catch (error) { /* 忽略 */ }
+                        }
+                        log('error', `平台提示：${context.limit}；这一节现在无法通过观看完成任务点，已停止自动等待，避免无限重播`);
+                        setActivity('平台限制：今日视频观看/任务点已达上限');
+                        setMode('error');
+                    }
+                    return false;
+                }
+                if (this._videoLimitKey && this._videoLimitKey !== step) this._videoLimitKey = '';
+
+                // 右侧已经出现对号时不用再压制倍速，交给目录监听切节。
+                // _forceSlowKey：这一节已经因为倍速播完未打勾而强制按 1x 重播，后续重新进入播放也不许回到 10x。
+                const restricted = (context.noSpeed || this._forceSlowKey === step) && !completedCatalogueCourseware();
+                const nextCeiling = restricted ? 1 : 0;
+                if (rateLimitCeiling !== nextCeiling) {
+                    rateLimitCeiling = nextCeiling;
+                    rateBlocked = false;
+                    this._rateWarned = false;
+                    this._rateResets = 0;
+                    const video = this._videoEl;
+                    if (video) {
+                        video.__xtRateRejected = false;
+                        video.__xtRateRequested = null;
+                        if (!video.paused) applyPlaybackRate(video);
+                    }
+                }
+                if (restricted) {
+                    if (this._rateLimitKey !== step) {
+                        this._rateLimitKey = step;
+                        log('warn', `平台任务点限制：${context.condition || (this._forceSlowKey === step ? '倍速播放结束后未计入观看时长' : '未完成任务点前不可倍速、不可拖拽')}。本视频已改用 1x 实际播放；若强行 10x，平台不会计入观看时长，播完只会重播且始终不出对号`);
+                        if (context.noSpeed) this._forceSlowKey = step;
+                        setActivity('平台限制：按 1x 实际播放，等待对号');
+                    }
+                } else if (this._rateLimitKey) {
+                    this._rateLimitKey = '';
+                }
+                return restricted;
+            },
+            _restartIncompleteVideo() {
+                if (this._destroyed || this._nextUnitPending || this._reviewPending || this._inlineQuizBusy) return;
+                const context = videoTaskContext();
+                if (context.limit) {
+                    this._syncVideoRateLimit();
+                    return;
+                }
+                if (completedCatalogueCourseware()) return;
+                const video = this._getVideoEl();
+                if (!video) return;
+                const key = learningStepSnapshot().identity;
+                this._forceSlowKey = key;
+                if (this._videoRetryKey !== key) {
+                    this._videoRetryKey = key;
+                    this._videoRetryCount = 0;
+                }
+                this._videoRetryCount++;
+                if (this._videoRetryCount > 2) {
+                    log('error', `同一小节已从头重播 ${this._videoRetryCount} 次仍未出现对号，已停止自动重播；请检查平台任务点是否受“今日观看时长上限”等限制`);
+                    setActivity('未出现对号，已停止自动重播');
+                    setMode('error');
+                    return;
+                }
+                // 无论面板上选的是 5x 还是 10x，重播都按 1x，才能被平台计入“实际观看时长”。
+                rateLimitCeiling = 1;
+                rateBlocked = false;
+                video.__xtRateRejected = false;
+                video.__xtRateRequested = null;
+                try {
+                    video.muted = true;
+                    video.defaultMuted = true;
+                    video.volume = 0;
+                } catch (error) { /* 忽略 */ }
+                applyPlaybackRate(video);
+                let needMinutes = 0;
+                try {
+                    if (Number.isFinite(video.duration) && video.duration > 0) needMinutes = Math.ceil(video.duration * 0.9 / 60);
+                } catch (error) { /* 忽略 */ }
+                log('warn', `视频播完 ${Math.round(this.configs.videoMarkWaitMs / 1000)} 秒仍没有对号：平台按实际观看时长结算，倍速不会计入；已改用 1x 从头重播${needMinutes ? `（至少约 ${needMinutes} 分钟）` : ''}，不会再点“下一节”`);
+                setActivity('未打勾：1x 重播补齐观看时长');
+                try { video.currentTime = 0; } catch (error) { /* 忽略 */ }
+                this._isPlaying = true;
+                this._videoEventHandle();
+                try {
+                    const promise = video.play();
+                    if (promise && typeof promise.catch === 'function') {
+                        promise.catch((error) => log('error', `重播失败：${error.message || error}`));
+                    }
+                } catch (error) {
+                    log('error', `重播失败：${error.message || error}`);
+                }
+                this._startVideoMonitoring();
             },
             _tryTimes: 0,
             _stepAdvanceTimes: 0,
@@ -3260,6 +3416,12 @@
             _markWaitIdentity: '',
             _markWaitTimer: null,
             _videoWaitTimer: null,
+            _videoRetryKey: '',
+            _videoRetryCount: 0,
+            _rateLimitKey: '',
+            _forceSlowKey: '',
+            _videoLimitKey: '',
+            _lastVideoEndedAt: 0,
             _coursewareTabTimer: null,
             _coursewareScrollIdentity: '',
             _emptySectionTimer: null,
@@ -3583,6 +3745,8 @@
                     this._stepWatchIdentity = learningStepSnapshot().identity;
                     if (this._currentStepTitle()) this._emptySectionSkips = 0;
                     if (this._tryCompletedCatalogueStep()) return;
+                    this._syncVideoRateLimit();
+                    if (state.mode === 'error' && this._videoLimitKey) return;
                     if (this._currentStepTitle() === '课件') {
                         this._handleCoursewareStep();
                         return;
@@ -3822,6 +3986,7 @@
                     this._videoEl = null;
                 }
                 if (!this._videoEl) {
+                    this._syncVideoRateLimit();
                     for (const doc of courseDocuments()) {
                         const video = Array.from(doc.querySelectorAll('video')).find(visible);
                         if (!video) continue;
@@ -3863,22 +4028,23 @@
                 this._boundVideoHandlers = null;
             },
             _handleVideoEnded() {
+                const now = Date.now();
+                if (now - (this._lastVideoEndedAt || 0) < 1000) return;
+                this._lastVideoEndedAt = now;
                 log('success', `“${truncate(this._cellData.currentVideoTitle || '当前视频', 24)}”播放完成`);
                 this._isPlaying = false;
                 this._clearCheckInterval();
+                // 平台任务点若规定“未完成前不可倍速”，10x 播完不会计入观看时长。
+                // 不能在这里点“下一节”（平台会弹出未完成任务点，随后脚本又会切回视频重播，形成死循环）。
+                this._syncVideoRateLimit();
+                if (state.mode === 'error' && this._videoLimitKey) return;
                 setActivity('视频已播完，等待右侧对号…');
-                // 不再 0.4 秒就点下一节：先留时间让平台把对号打上，等不到再按视频规则继续。
                 if (this._videoWaitTimer) clearTimeout(this._videoWaitTimer);
                 this._videoWaitTimer = setTimeout(() => {
                     this._videoWaitTimer = null;
                     if (this._destroyed || this._nextUnitPending || this._reviewPending || this._inlineQuizBusy) return;
-                    if (!settings.autoNext) {
-                        setActivity('视频已播完，自动跳节已关闭');
-                        return;
-                    }
                     if (completedCatalogueCourseware()) return; // 对号已出现，交给对号监听去跳
-                    log('warn', `视频播完 ${Math.round(this.configs.videoMarkWaitMs / 1000)} 秒仍没有对号（平台可能没把倍速播放计入观看时长），按“下一节”继续；建议把倍速调低重看这一节`);
-                    this.nextUnit();
+                    this._restartIncompleteVideo();
                 }, this.configs.videoMarkWaitMs);
             },
             _handleVideoLoaded() {
@@ -3887,13 +4053,29 @@
             _handleVideoPlay() {
                 this._isPlaying = true;
                 this._stepSwitchPending = false;
+                if (this._videoWaitTimer) {
+                    clearTimeout(this._videoWaitTimer);
+                    this._videoWaitTimer = null;
+                }
+                this._syncVideoRateLimit();
                 const video = this._getVideoEl();
+                if (video) {
+                    try {
+                        video.muted = true;
+                        video.defaultMuted = true;
+                        video.volume = 0;
+                    } catch (error) { /* 忽略 */ }
+                    applyPlaybackRate(video);
+                }
                 this._guardLastTime = Number(video?.currentTime || 0);
                 this._guardLastWallTs = Date.now();
                 if (this._delayedNextUnitTimer) {
                     clearTimeout(this._delayedNextUnitTimer);
                     this._delayedNextUnitTimer = null;
                 }
+                // 平台自己重播时，_handleVideoEnded 已经清掉过检查定时器；这里必须重新启动，
+                // 才能继续观察对号并在不被计数时切回 1x。
+                this._startVideoMonitoring();
             },
             _handleVideoPause() {
                 if (this._inlineQuizBusy) return;
@@ -3902,7 +4084,7 @@
                 log('info', '视频已暂停');
             },
             _handleVideoRateChange() {
-                const rate = Number(settings.rate) || 0;
+                const rate = playbackTargetRate();
                 const video = this._videoEl;
                 if (rate <= 0 || rateBlocked || !video) return;
                 if (Math.abs(Number(video.playbackRate || 1) - rate) < 0.01) {
@@ -4353,7 +4535,10 @@
                 unlockRateLock(video);
             }
             applyRateToCurrent();
-            log('info', rate > 0 ? `播放目标已设为 ${rate}x（含后续视频），实际值见面板底部` : '播放倍速已恢复为跟随页面');
+            const effective = playbackTargetRate();
+            log('info', rate > 0
+                ? `播放目标已设为 ${rate}x（含后续视频），实际值见面板底部${rateLimitCeiling > 0 && effective !== rate ? `；当前任务点受平台“不可倍速”限制，实际按 ${effective || 1}x` : ''}`
+                : '播放倍速已恢复为跟随页面');
         });
         ui.lockEl.addEventListener('change', () => {
             settings.lockRate = ui.lockEl.checked;
